@@ -34,7 +34,7 @@ def main() -> None:
     settings.validate()
 
     from src.document_loader import load_file, SUPPORTED_EXTENSIONS
-    from src.chunker import chunk_documents
+    from chunking.router import chunk_document
     from src.bm25_encoder import fit_and_save, reset_encoder
 
     dir_path = Path(args.dir or settings.data_dir).resolve()
@@ -43,13 +43,13 @@ def main() -> None:
     all_texts: list[str] = []
     for ext in SUPPORTED_EXTENSIONS:
         for fp in sorted(dir_path.rglob(f"*{ext}")):
-            if fp.name.startswith(".") or "eval" in fp.parts:
+            if fp.name.startswith(".") or fp.name in ("bm25_model.json", "parent_store.json", "parent_child_manifest.json") or "eval" in fp.parts:
                 continue
-            docs = load_file(fp)
-            if not docs:
+            content, file_type, page_count = load_file(fp)
+            if content is None:
                 continue
-            chunks = chunk_documents(docs)
-            all_texts.extend(c.page_content for c in chunks)
+            chunks = chunk_document(file_type, content, doc_id=fp.name, page_count=page_count)
+            all_texts.extend(c.embed_text for c in chunks)
             logger.info(f"  {fp.name}: {len(chunks)} chunks")
 
     if not all_texts:

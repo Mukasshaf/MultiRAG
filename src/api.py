@@ -40,7 +40,7 @@ if _static_dir.exists():
 class ChatRequest(BaseModel):
     query: str
     session_id: Optional[str] = None
-    top_k: int = 5
+    top_k: Optional[int] = None
     filters: Optional[dict] = None
 
 @app.get("/", include_in_schema=False)
@@ -119,7 +119,7 @@ async def upload_documents(files: List[UploadFile] = File(...)):
     data_path = Path(settings.data_dir)
     data_path.mkdir(parents=True, exist_ok=True)
 
-    ALLOWED_SUFFIXES = {".pdf", ".txt", ".docx", ".csv", ".json", ".xlsx"}
+    ALLOWED_SUFFIXES = {".pdf", ".txt", ".docx", ".json", ".md", ".pptx"}
 
     results = []
     index = get_index()

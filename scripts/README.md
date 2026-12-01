@@ -1,6 +1,6 @@
 # MultiRAG Maintenance & Evaluation Scripts
 
-This directory contains standalone CLI tools for offline ingestion, BM25 model training, and RAG evaluation benchmarking.
+Standalone CLI scripts for offline document ingestion, BM25 vocabulary fitting, and RAGAS evaluation.
 
 ---
 
@@ -8,108 +8,114 @@ This directory contains standalone CLI tools for offline ingestion, BM25 model t
 
 | Script | Command | Purpose |
 | :--- | :--- | :--- |
-| **`ingest.py`** | `uv run python scripts/ingest.py` | Scans documents, applies chunking strategies, creates dense embeddings, and upserts vectors to Pinecone. |
-| **`fit_bm25.py`** | `uv run python scripts/fit_bm25.py` | Fits BM25 vocabulary on all indexed chunks and exports `bm25_model.json` for hybrid sparse search. |
-| **`evaluate.py`** | `uv run python scripts/evaluate.py` | Runs end-to-end RAG accuracy evaluation against a benchmark dataset (calculates Hit Rate, MRR, and latency). |
+| **`ingest.py`** | `uv run python scripts/ingest.py` | Scans documents in `DATA_DIR`, applies modality-aware chunking, embeds chunks, and upserts dense + sparse vectors to Pinecone. |
+| **`fit_bm25.py`** | `uv run python scripts/fit_bm25.py` | Fits the BM25 vocabulary over all corpus chunks and saves `data/bm25_model.json`. |
+| **`evaluate.py`** | `uv run python scripts/evaluate.py` | Runs end-to-end RAGAS evaluation (`Faithfulness`, `Answer Relevancy`, `Context Precision`, `Context Recall`) against a golden dataset. |
 
 ---
 
 ## 1. Document Ingestion — `scripts/ingest.py`
 
-Coordinates the entire document ingestion pipeline from the command line without opening the web browser.
+Coordinates document ingestion from the command line without starting the web server.
 
-### Features:
-- Automatically routes each file to its optimal chunking strategy based on file extension and page count.
-- Computes SHA-256 / modification timestamps to skip already-ingested files.
-- Generates 384-dimensional dense vectors using `all-MiniLM-L6-v2`.
-- Batches vector upserts to Pinecone Serverless.
+### Behavior
+- Routes each supported file (`.pdf`, `.txt`, `.docx`, `.json`, `.md`, `.pptx`) through `chunking/router.py`.
+- Tracks ingested files via file size, mtime, and SHA-256 hash in `DATA_DIR/.ingested_registry.json` to skip unchanged files.
+- Generates 384-dimensional dense vectors using `paraphrase-multilingual-MiniLM-L12-v2` and fits/upserts BM25 sparse vectors to Pinecone Serverless.
 
-### Usage:
+### Usage
 ```bash
-# Ingest any new files in the default data directory (configured in .env)
+# Ingest new or modified files in the default DATA_DIR
 uv run python scripts/ingest.py
 
-# Force re-ingest all files (even if previously tracked)
+# Force re-ingestion of all files
 uv run python scripts/ingest.py --force
 
-# Ingest from a specific custom folder
+# Ingest from a custom folder
 uv run python scripts/ingest.py --dir path/to/my_documents
-
-# Ingest a single file
-uv run python scripts/ingest.py --file path/to/my_documents/report.pdf
 ```
 
-### CLI Arguments:
+### CLI Arguments
 | Argument | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--dir` | `str` | `.env: DATA_DIR` | Target directory containing documents to ingest |
-| `--file` | `str` | `None` | Path to a single specific document to ingest |
 | `--force` | `flag` | `False` | Bypasses the ingestion registry and re-chunks all files |
 
 ---
 
 ## 2. BM25 Model Fitting — `scripts/fit_bm25.py`
 
-Computes the term frequency and inverse document frequency (TF-IDF) statistics over your indexed documents to build the BM25 sparse vocabulary.
+Fits TF-IDF / BM25 statistics across the document directory and exports the sparse encoder model.
 
-### When to run this:
-- **After first ingesting documents into Pinecone.**
-- **Whenever you add a substantial batch of new files or re-ingest with `--force`.**
-
-### Usage:
+### Usage
 ```bash
-# Fit BM25 on the default data directory
+# Fit BM25 on the default DATA_DIR
 uv run python scripts/fit_bm25.py
 
 # Fit BM25 on a custom folder
 uv run python scripts/fit_bm25.py --dir path/to/my_documents
 ```
 
-### Output:
-Generates `data/bm25_model.json` (or the path defined in `BM25_MODEL_PATH`), containing the token weights needed for hybrid search alpha blending during live queries.
+Outputs `data/bm25_model.json` (or `BM25_MODEL_PATH`). Re-run `uv run python scripts/ingest.py --force` afterwards if you want to refresh sparse vectors in Pinecone.
 
 ---
 
-## 3. RAG Evaluation Benchmark — `scripts/evaluate.py`
+## 3. RAGAS Evaluation — `scripts/evaluate.py`
 
-Measures the retrieval quality and answer fidelity of the MultiRAG system against a golden set of questions and expected answers.
+Evaluates retrieval and generation quality against a golden set using RAGAS and either the **`omnirouter`** or **`ollama`** (local Ollama or Ollama Cloud via `OLLAMA_JUDGE_MODEL`) judge.
 
-### Metrics Computed:
-- **Hit Rate @ K:** Percentage of queries where the true relevant document is present in the retrieved candidates.
-- **Mean Reciprocal Rank (MRR):** Measures how high up the correct document appears after BAAI cross-encoder reranking.
-- **Latency / Response Time:** Average query condensation, retrieval, and LLM synthesis duration.
+### Metrics Computed
+- **Faithfulness**: Claims in the generated answer supported by the retrieved context.
+- **Answer Relevancy**: How directly the generated answer addresses the question.
+- **Context Precision**: Signal-to-noise ranking quality of retrieved chunks.
+- **Context Recall**: Ground-truth coverage within the retrieved contexts.
 
-### Usage:
+### Usage
 ```bash
-# Run benchmark with default settings
+# Run with default golden set (data/eval/golden_set_v2.json) and default judge from .env
 uv run python scripts/evaluate.py
 
-# Run benchmark with custom sample size
-uv run python scripts/evaluate.py --samples 20
+# Use OmniRouter judge explicitly
+uv run python scripts/evaluate.py --judge omnirouter
 
-# Run evaluation and save JSON report
-uv run python scripts/evaluate.py --output eval_report.json
+# Use Ollama / Ollama Cloud judge (uses OLLAMA_JUDGE_MODEL if set)
+uv run python scripts/evaluate.py --judge ollama
+
+# Quick 5-question smoke test without saving CSV history
+uv run python scripts/evaluate.py --limit 5 --no-save
+
+# Re-run Pinecone retrieval and answer generation without caches
+uv run python scripts/evaluate.py --fresh-retrieval --no-cache
 ```
 
+### CLI Arguments
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `--golden` | `data/eval/golden_set_v2.json` | Path to golden set JSON |
+| `--judge` | `RAGAS_JUDGE` (`omnirouter`) | LLM judge provider: `omnirouter` or `ollama` |
+| `--limit` | `None` | Evaluate only the first `N` entries |
+| `--no-save` | `False` | Skip writing `per_question_results.csv` and appending to `results_history.csv` |
+| `--no-rerank` | `False` | Skip cross-encoder reranking during evaluation |
+| `--no-cache` | `False` | Ignore `retrieval_cache.json` and `rag_answers_cache.json` |
+| `--fresh-retrieval` | `False` | Re-run Pinecone + reranker even if cached candidates exist |
+| `--rag-delay` | `0.0` | Seconds to sleep between uncached RAG calls |
+
+### Outputs
+- `data/eval/per_question_results.csv`: Per-question scores, answers, and contexts for the latest run.
+- `data/eval/results_history.csv`: Historical summary rows appended after each saved run.
+
 ---
 
-##  Recommended End-to-End Workflow
-
-When setting up or updating your MultiRAG knowledge base:
+## Recommended End-to-End Workflow
 
 ```bash
-# Step 1: Copy documents into data/
-cp path/to/files/* data/documents/
-
-# Step 2: Ingest documents into Pinecone
+# Step 1: Place documents inside data/
+# Step 2: Ingest documents and build BM25 sparse model
 uv run python scripts/ingest.py --force
 
-# Step 3: Train and save the BM25 model weights
-uv run python scripts/fit_bm25.py
+# Step 3: Optionally verify RAGAS evaluation
+uv run python scripts/evaluate.py --judge omnirouter
 
-# Step 4: Run evaluation to verify retrieval precision
-uv run python scripts/evaluate.py
-
-# Step 5: Start the web application
+# Step 4: Start the web application (uses local Ollama qwen3:8b)
 uv run python main.py
 ```

@@ -1,29 +1,45 @@
 """
 Usage:
     uv run python scripts/evaluate.py                          # use default judge from .env
-    uv run python scripts/evaluate.py --judge ollama           # local Ollama
-    uv run python scripts/evaluate.py --judge openrouter       # OpenRouter
-    uv run python scripts/evaluate.py --judge nvidia           # NVIDIA NIM
-    uv run python scripts/evaluate.py --judge omnirouter       # OmniRouter
+    uv run python scripts/evaluate.py --judge omnirouter       # OmniRouter gateway
+    uv run python scripts/evaluate.py --judge ollama           # Ollama / Ollama Cloud
     uv run python scripts/evaluate.py --limit 5 --no-save      # quick smoke test
 """
 from __future__ import annotations
+
+import os
+
+os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
+os.environ["KMP_BLOCKTIME"] = "0"
+os.environ["PYTHONUNBUFFERED"] = "1"
+
+import sys
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
 
 import argparse
 import csv
 import json
 import logging
 import math
-import sys
-from datetime import datetime
+import time
+import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from langchain_community.embeddings import HuggingFaceEmbeddings as LCHuggingFaceEmbeddings
+from langchain_openai import ChatOpenAI
 from ragas.embeddings.base import LangchainEmbeddingsWrapper
 from ragas.llms import LangchainLLMWrapper
 from ragas.run_config import RunConfig
-from langchain_community.embeddings import HuggingFaceEmbeddings as LCHuggingFaceEmbeddings
+
 from config import settings
 
 logging.basicConfig(
@@ -32,83 +48,94 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("evaluate")
+ANSWER_RELEVANCY_STRICTNESS = 3
+ANSWER_CACHE_VERSION = 3
 
 
+def _get_eval_embeddings():
+    return LangchainEmbeddingsWrapper(
+        LCHuggingFaceEmbeddings(model_name=settings.embedding_model)
+    )
 
-eval_embeddings = LangchainEmbeddingsWrapper(
-    LCHuggingFaceEmbeddings(model_name=settings.embedding_model)
-)
+
+class OmniRouterChatOpenAI(ChatOpenAI):
+    """ChatOpenAI subclass ensuring n=1 compatibility with the OmniRouter gateway."""
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if "n" in payload and payload["n"] > 1:
+            payload["n"] = 1
+        return payload
+
+    def _get_invocation_params(self, stop=None, **kwargs):
+        params = super()._get_invocation_params(stop=stop, **kwargs)
+        if "n" in params and params["n"] > 1:
+            params["n"] = 1
+        return params
+
+
+def _resolve_ollama_judge_model() -> str:
+    env_judge_model = os.getenv("RAGAS_JUDGE_MODEL") if os.getenv("RAGAS_JUDGE") == "ollama" else None
+    return (
+        os.getenv("OLLAMA_JUDGE_MODEL")
+        or env_judge_model
+        or settings.ollama_model
+    )
+
+
+def _resolve_omnirouter_judge_model() -> str:
+    env_judge_model = os.getenv("RAGAS_JUDGE_MODEL") if os.getenv("RAGAS_JUDGE") == "omnirouter" else None
+    return (
+        os.getenv("OMNIROUTER_JUDGE_MODEL")
+        or env_judge_model
+        or "antigravity/gemini-3.8-flash-high"
+    )
 
 
 def _build_llm_judge(provider: str) -> LangchainLLMWrapper:
-    import os
-
     provider = provider.lower().strip()
     logger.info(f"[JUDGE] Building LLM judge using provider: '{provider}'")
 
     if provider == "ollama":
-        from langchain_community.llms import Ollama
-        model = os.getenv("RAGAS_JUDGE_MODEL") or settings.ollama_model
-        logger.info(f"[JUDGE] Ollama model: {model}")
-        return LangchainLLMWrapper(Ollama(model=model))
-
-    from langchain_openai import ChatOpenAI
-
-    if provider == "openrouter":
-        api_key = os.getenv("OPENROUTER_API_KEY", "")
-        model   = os.getenv("RAGAS_JUDGE_MODEL") or os.getenv("OPENROUTER_JUDGE_MODEL", "google/gemini-flash-1.5")
-        base_url = "https://openrouter.ai/api/v1"
-        if not api_key:
-            raise ValueError("OPENROUTER_API_KEY not set in .env")
-        logger.info(f"[JUDGE] OpenRouter model: {model}")
+        base_url = os.getenv("OLLAMA_BASE_URL") or settings.ollama_base_url
+        model = _resolve_ollama_judge_model()
+        v1_url = f"{base_url.rstrip('/')}/v1"
+        logger.info(f"[JUDGE] Ollama model: {model} via {v1_url}")
         llm = ChatOpenAI(
             model=model,
-            api_key=api_key,
-            base_url=base_url,
-            default_headers={"HTTP-Referer": "https://github.com/Mukasshaf/MultiRAG"},
+            api_key="ollama",
+            base_url=v1_url,
+            timeout=180.0,
+            max_retries=3,
         )
+        return LangchainLLMWrapper(llm)
 
-    elif provider == "nvidia":
-        api_key = os.getenv("NVIDIA_API_KEY", "")
-        model   = os.getenv("RAGAS_JUDGE_MODEL") or os.getenv("NVIDIA_JUDGE_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
-        base_url = "https://integrate.api.nvidia.com/v1"
-        if not api_key:
-            raise ValueError("NVIDIA_API_KEY not set in .env")
-        logger.info(f"[JUDGE] NVIDIA NIM model: {model}")
-        llm = ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=base_url,
-        )
-
-    elif provider == "omnirouter":
-        api_key  = os.getenv("OMNIROUTER_API_KEY", "")
-        model    = os.getenv("RAGAS_JUDGE_MODEL") or os.getenv("OMNIROUTER_JUDGE_MODEL", "gpt-4o-mini")
-        base_url = os.getenv("OMNIROUTER_BASE_URL", "https://api.omnirouter.ai/v1")
+    if provider == "omnirouter":
+        api_key = os.getenv("OMNIROUTER_API_KEY", "")
+        model = _resolve_omnirouter_judge_model()
+        base_url = os.getenv("OMNIROUTER_BASE_URL", "http://127.0.0.1:20128/v1")
         if not api_key:
             raise ValueError("OMNIROUTER_API_KEY not set in .env")
         logger.info(f"[JUDGE] OmniRouter model: {model} @ {base_url}")
-        llm = ChatOpenAI(
+        llm = OmniRouterChatOpenAI(
             model=model,
             api_key=api_key,
             base_url=base_url,
+            temperature=0,
+            timeout=120.0,
+            max_retries=5,
         )
+        return LangchainLLMWrapper(llm)
 
-    else:
-        raise ValueError(
-            f"Unknown judge provider: '{provider}'. "
-            "Choose one of: ollama, openrouter, nvidia, omnirouter"
-        )
-
-    return LangchainLLMWrapper(llm)
+    raise ValueError(
+        f"Unknown judge provider: '{provider}'. Choose one of: ollama, omnirouter"
+    )
 
 
 def _build_run_config(provider: str) -> RunConfig:
-    """Return RunConfig tuned for the provider type."""
     if provider == "ollama":
-        return RunConfig(timeout=600, max_retries=2, max_workers=1, max_wait=60)
-    else:
-        return RunConfig(timeout=600, max_retries=5, max_workers=4, max_wait=120)
+        return RunConfig(timeout=300, max_retries=3, max_workers=6, max_wait=60)
+    return RunConfig(timeout=300, max_retries=5, max_workers=2, max_wait=60)
 
 
 def _safe_score(val) -> float | None:
@@ -124,23 +151,45 @@ def _safe_score(val) -> float | None:
         return None
 
 
-def run_rag(question: str) -> tuple[str, list[str]]:
+def _get_judge_model_name(provider: str) -> str:
+    if provider == "omnirouter":
+        return _resolve_omnirouter_judge_model()
+    if provider == "ollama":
+        return _resolve_ollama_judge_model()
+    return provider
+
+
+def run_rag(question: str, skip_rerank: bool = False) -> tuple[str, list[str], list[dict]]:
     from src.rag_chain import ask
-    result = ask(question)
+
+    session_id = f"eval-{uuid.uuid4().hex[:8]}"
+    result = ask(
+        session_id,
+        question,
+        skip_rerank=skip_rerank,
+        include_candidates=True,
+    )
     answer = result.get("answer", "")
-    contexts = [s.get("text", "") for s in result.get("sources", []) if s.get("text")]
-    return answer, contexts
+    contexts = result.get("retrieved_contexts") or [""]
+    candidates = result.get("all_candidates") or []
+    return answer, contexts, candidates
 
 
 def main() -> None:
-    import os
-    default_judge = os.getenv("RAGAS_JUDGE", "ollama")
+    default_judge = os.getenv("RAGAS_JUDGE", "omnirouter")
+    if default_judge not in ("ollama", "omnirouter"):
+        default_judge = "omnirouter"
 
     parser = argparse.ArgumentParser(description="RAGAS evaluation for MultiRAG")
     parser.add_argument(
         "--golden",
-        default="data/eval/golden_set.json",
+        default="data/eval/golden_set_v2.json",
         help="Path to golden set JSON",
+    )
+    parser.add_argument(
+        "--fresh-retrieval",
+        action="store_true",
+        help="Ignore cached retrieval candidates and re-run Pinecone + reranking from scratch",
     )
     parser.add_argument(
         "--limit",
@@ -154,10 +203,27 @@ def main() -> None:
         help="Do not append results to the history CSV",
     )
     parser.add_argument(
+        "--rag-delay",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Sleep SECONDS between each RAG call (default: 0)",
+    )
+    parser.add_argument(
+        "--no-rerank",
+        action="store_true",
+        help="Disable cross-encoder reranker during evaluation",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Ignore cached RAG answers and regenerate them from scratch",
+    )
+    parser.add_argument(
         "--judge",
         default=default_judge,
-        choices=["ollama", "openrouter", "nvidia", "omnirouter"],
-        help=f"LLM judge provider (default from .env RAGAS_JUDGE={default_judge!r})",
+        choices=["ollama", "omnirouter"],
+        help=f"LLM judge provider (default: {default_judge!r})",
     )
     args = parser.parse_args()
 
@@ -175,6 +241,7 @@ def main() -> None:
     logger.info(f"Loaded {len(golden)} eval entries from {golden_path}")
 
     try:
+        from datasets import Dataset
         from ragas import evaluate
         from ragas.metrics import (
             answer_relevancy,
@@ -182,7 +249,8 @@ def main() -> None:
             context_recall,
             faithfulness,
         )
-        from datasets import Dataset
+
+        answer_relevancy.strictness = ANSWER_RELEVANCY_STRICTNESS
     except ImportError:
         logger.error("ragas and datasets are required: uv add ragas datasets")
         sys.exit(1)
@@ -195,22 +263,94 @@ def main() -> None:
 
     run_config = _build_run_config(args.judge)
 
+    retrieval_cache_path = Path("data/eval/retrieval_cache.json")
+    retrieval_cache: dict[str, list] = {}
+    if not args.fresh_retrieval and not args.no_cache and retrieval_cache_path.exists():
+        try:
+            with open(retrieval_cache_path, "r", encoding="utf-8") as f:
+                retrieval_cache = json.load(f)
+            logger.info(f"Loaded {len(retrieval_cache)} cached retrieval entries from {retrieval_cache_path}")
+        except Exception as e:
+            logger.warning(f"Could not load retrieval cache: {e}")
+
+    answer_cache_path = Path("data/eval/rag_answers_cache.json")
+    answer_cache: dict[str, dict] = {}
+    if not args.no_cache and answer_cache_path.exists():
+        try:
+            with open(answer_cache_path, "r", encoding="utf-8") as f:
+                answer_cache = json.load(f)
+            logger.info(f"Loaded {len(answer_cache)} cached answers from {answer_cache_path}")
+        except Exception as e:
+            logger.warning(f"Could not load answer cache: {e}")
+
+    from src.rag_chain import _build_context_parts, generate_answer_for_contexts
+
     questions, answers, contexts, ground_truths = [], [], [], []
 
     for i, entry in enumerate(golden, 1):
         q = entry["question"]
         gt = entry["ground_truth"]
-        logger.info(f"[{i}/{len(golden)}] Running: {q[:70]}...")
-        try:
-            answer, ctx = run_rag(q)
-        except Exception as e:
-            logger.warning(f"  RAG failed for entry {i}: {e}")
-            answer = ""
-            ctx = []
+
+        if q in answer_cache and not args.no_cache and answer_cache[q].get("context_source_version") == ANSWER_CACHE_VERSION:
+            logger.info(f"[{i}/{len(golden)}] [CACHED] {q[:70]}...")
+            answer = answer_cache[q].get("answer", "")
+            ctx = answer_cache[q].get("contexts", [])
+        else:
+            candidates = None
+            if q in retrieval_cache and not args.fresh_retrieval:
+                logger.info(f"[{i}/{len(golden)}] [FROM-RETRIEVAL-CACHE] {q[:70]}...")
+                candidates = retrieval_cache[q]
+                ctx = _build_context_parts(
+                    candidates[: settings.top_k],
+                    max_chars=8000,
+                    all_candidates=candidates,
+                )
+                answer = generate_answer_for_contexts(q, ctx)
+            else:
+                logger.info(f"[{i}/{len(golden)}] Running RAG: {q[:70]}...")
+                answer, ctx, candidates = "", [], []
+                for attempt in range(3):
+                    try:
+                        answer, ctx, candidates = run_rag(q, skip_rerank=args.no_rerank)
+                        if answer:
+                            break
+                    except Exception as e:
+                        logger.warning(f"  RAG attempt {attempt+1}/3 failed for entry {i}: {e}")
+                        if attempt < 2:
+                            time.sleep(2.0)
+
+                if candidates:
+                    retrieval_cache[q] = candidates
+                    try:
+                        retrieval_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        with open(retrieval_cache_path, "w", encoding="utf-8") as f:
+                            json.dump(retrieval_cache, f, ensure_ascii=False)
+                    except Exception as e:
+                        logger.warning(f"Could not persist retrieval cache: {e}")
+
+            answer_cache[q] = {
+                "question": q,
+                "answer": answer,
+                "contexts": ctx,
+                "ground_truth": gt,
+                "category": entry.get("category", "general"),
+                "context_source_version": ANSWER_CACHE_VERSION,
+            }
+            try:
+                answer_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(answer_cache_path, "w", encoding="utf-8") as f:
+                    json.dump(answer_cache, f, indent=2, ensure_ascii=False)
+            except Exception as e:
+                logger.warning(f"Could not persist answer cache: {e}")
+
+            if args.rag_delay > 0 and i < len(golden):
+                logger.info(f"  Sleeping {args.rag_delay}s before next RAG call...")
+                time.sleep(args.rag_delay)
 
         questions.append(q)
         answers.append(answer)
-        contexts.append(ctx if ctx else [""])
+        clean_ctx = [c for c in ctx if c] if ctx else [""]
+        contexts.append(clean_ctx if clean_ctx else [""])
         ground_truths.append(gt)
 
     logger.info(f"Running RAGAS evaluation (judge={args.judge}, workers={run_config.max_workers})...")
@@ -227,15 +367,16 @@ def main() -> None:
         eval_dataset,
         metrics=[faithfulness, answer_relevancy, context_precision, context_recall],
         llm=llm_judge,
-        embeddings=eval_embeddings,
+        embeddings=_get_eval_embeddings(),
         run_config=run_config,
+        raise_exceptions=False,
     )
 
     scores = {
-        "faithfulness":      _safe_score(results["faithfulness"]),
-        "answer_relevancy":  _safe_score(results["answer_relevancy"]),
+        "faithfulness": _safe_score(results["faithfulness"]),
+        "answer_relevancy": _safe_score(results["answer_relevancy"]),
         "context_precision": _safe_score(results["context_precision"]),
-        "context_recall":    _safe_score(results["context_recall"]),
+        "context_recall": _safe_score(results["context_recall"]),
     }
 
     print("\n" + "=" * 58)
@@ -247,12 +388,44 @@ def main() -> None:
         print(f"  {label}: {value}")
     print("=" * 58)
 
+    try:
+        cat_rows = defaultdict(list)
+        df_records = results.to_pandas().to_dict(orient="records")
+        for entry, row in zip(golden, df_records):
+            cat_rows[entry.get("category", "general")].append(row)
+
+        print("\n" + "-" * 58)
+        print("  Per-Category RAGAS Breakdown")
+        print("-" * 58)
+        for cat, rows in cat_rows.items():
+            print(f"  [{cat}] ({len(rows)} questions):")
+            for m in ["faithfulness", "answer_relevancy", "context_precision", "context_recall"]:
+                vals = [r[m] for r in rows if r.get(m) is not None and not (isinstance(r[m], float) and math.isnan(r[m]))]
+                avg = sum(vals) / len(vals) if vals else None
+                lbl = m.replace("_", " ").title().ljust(20)
+                val_str = f"{avg:.4f}" if avg is not None else "N/A"
+                print(f"    {lbl}: {val_str}")
+        print("-" * 58)
+    except Exception as e:
+        logger.warning(f"Could not compute per-category breakdown: {e}")
+
+    judge_model_name = _get_judge_model_name(args.judge)
+    if not args.no_save:
+        try:
+            df = results.to_pandas()
+            df["category"] = [e.get("category", "general") for e in golden]
+            df["judge_provider"] = args.judge
+            df["judge_model"] = judge_model_name
+            per_q_path = Path("data/eval/per_question_results.csv")
+            per_q_path.parent.mkdir(parents=True, exist_ok=True)
+            df.to_csv(per_q_path, index=False)
+            logger.info(f"Per-question results saved to {per_q_path}")
+        except Exception as e:
+            logger.warning(f"Could not save per-question CSV: {e}")
+
     timed_out = [k for k, v in scores.items() if v is None]
     if timed_out:
-        logger.warning(
-            f"Metrics that timed out: {timed_out}. "
-            "Try a faster judge with --judge openrouter or increase timeout."
-        )
+        logger.warning(f"Metrics that timed out: {timed_out}.")
 
     if not args.no_save:
         history_path = Path("data/eval/results_history.csv")
@@ -269,17 +442,24 @@ def main() -> None:
             )
             if write_header:
                 writer.writeheader()
+            judge_desc = f"{args.judge} ({judge_model_name})"
+            notes = f"Hybrid ({'no-rerank' if args.no_rerank else 'cross-encoder'}) + direct top_k={settings.top_k}"
             writer.writerow(
                 {
-                    "timestamp": datetime.utcnow().isoformat(),
-                    "judge": args.judge,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "judge": judge_desc,
                     "num_entries": len(golden),
                     **scores,
-                    "notes": "",
+                    "notes": notes,
                 }
             )
         logger.info(f"Results saved to {history_path}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)

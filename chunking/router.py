@@ -6,7 +6,7 @@ from .strategies import (
     header_ancestor_chunk,
     slide_node_chunk,
     schema_aware_chunk,
-    hierarchical_parent_child_chunk
+    granular_text_chunk,
 )
 
 def classify_pdf(page_count: int) -> str:
@@ -19,12 +19,15 @@ def chunk_document(file_type: str, content: Any, doc_id: str, page_count: int = 
     if file_type == "pdf":
         pdf_type = classify_pdf(page_count)
         if pdf_type == "textbook":
-            return hierarchical_parent_child_chunk(content, doc_id)
+            return granular_text_chunk(content, doc_id, "pdf")
         else:
             return recursive_fallback_chunk(content, doc_id, "pdf")
     
     elif file_type == "docx":
-        return header_ancestor_chunk(content, doc_id, "docx")
+        if len(content) > 1000:
+            return granular_text_chunk(content, doc_id, "docx")
+        else:
+            return recursive_fallback_chunk(content, doc_id, "docx")
     
     elif file_type == "md":
         return header_ancestor_chunk(content, doc_id, "md")
@@ -36,6 +39,8 @@ def chunk_document(file_type: str, content: Any, doc_id: str, page_count: int = 
         return schema_aware_chunk(content, doc_id)
         
     elif file_type == "txt":
+        if len(content) > 1200:
+            return granular_text_chunk(content, doc_id, "txt")
         return recursive_fallback_chunk(content, doc_id, "txt")
         
     else:

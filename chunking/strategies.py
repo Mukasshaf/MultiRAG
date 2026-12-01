@@ -1,30 +1,39 @@
 from typing import List, Dict, Any
 from .models import Chunk
-from .parent_store import write_parent
 import json
 
-def recursive_fallback_chunk(text: str, doc_id: str, source_type: str) -> List[Chunk]:
+_CHILD_CHUNK_SIZE = 380
+_CHILD_CHUNK_OVERLAP = 50
+_TEXT_SEPARATORS = ["\n\n", "\n", ". ", " ", ""]
+
+
+def _split_granular(text: str, chunk_size: int = _CHILD_CHUNK_SIZE, chunk_overlap: int = _CHILD_CHUNK_OVERLAP) -> List[str]:
     from langchain_text_splitters import RecursiveCharacterTextSplitter
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
         length_function=len,
-        separators=["\n\n", "\n", ". ", " ", ""]
+        separators=_TEXT_SEPARATORS,
     )
-    texts = splitter.split_text(text)
+    return splitter.split_text(text)
+
+
+def recursive_fallback_chunk(text: str, doc_id: str, source_type: str) -> List[Chunk]:
+    texts = _split_granular(text, chunk_size=1000, chunk_overlap=150)
     chunks = []
     for i, t in enumerate(texts):
         meta = {
             "chunk_index": i,
             "source_type": source_type,
-            "content_type": "text"
+            "content_type": "text",
         }
         chunks.append(Chunk(embed_text=t, payload_text=t, metadata=meta))
     return chunks
 
+
 def header_ancestor_chunk(content: str, doc_id: str, file_type: str) -> List[Chunk]:
     from langchain_text_splitters import MarkdownHeaderTextSplitter
-    
+
     headers_to_split_on = [
         ("#", "Header 1"),
         ("##", "Header 2"),
@@ -32,25 +41,23 @@ def header_ancestor_chunk(content: str, doc_id: str, file_type: str) -> List[Chu
     ]
     markdown_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=headers_to_split_on)
     md_header_splits = markdown_splitter.split_text(content)
-    
+
     chunks = []
-    for i, split in enumerate(md_header_splits):
-        header_path = []
-        for key in ["Header 1", "Header 2", "Header 3"]:
-            if key in split.metadata:
-                header_path.append(split.metadata[key])
-        
+    chunk_counter = 0
+    for split in md_header_splits:
+        header_path = [split.metadata[key] for key in ("Header 1", "Header 2", "Header 3") if key in split.metadata]
         path_str = " > ".join(header_path) if header_path else "Document"
-        embed_text = f"Section: {path_str}\n\n{split.page_content}"
-        payload_text = embed_text
-        
-        meta = {
-            "chunk_index": i,
-            "source_type": file_type,
-            "content_type": "text"
-        }
-        chunks.append(Chunk(embed_text=embed_text, payload_text=payload_text, metadata=meta))
-    
+        section_text = f"Section: {path_str}\n\n{split.page_content}"
+
+        for c_text in _split_granular(section_text):
+            meta = {
+                "chunk_index": chunk_counter,
+                "source_type": file_type,
+                "content_type": "text",
+            }
+            chunks.append(Chunk(embed_text=c_text, payload_text=c_text, metadata=meta))
+            chunk_counter += 1
+
     return chunks
 
 def slide_node_chunk(prs: Any, doc_id: str) -> List[Chunk]:
@@ -109,26 +116,14 @@ def schema_aware_chunk(data: Any, doc_id: str) -> List[Chunk]:
         
     return chunks
 
-def hierarchical_parent_child_chunk(text: str, doc_id: str) -> List[Chunk]:
-    parent_id = write_parent(doc_id, text)
-    
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=400,
-        chunk_overlap=50,
-        length_function=len,
-        separators=["\n\n", "\n", ". ", " ", ""]
-    )
-    texts = splitter.split_text(text)
-    
+def granular_text_chunk(text: str, doc_id: str, source_type: str = "pdf") -> List[Chunk]:
+    """Split long documents into 380-char overlapping chunks for direct retrieval."""
     chunks = []
-    for i, t in enumerate(texts):
+    for chunk_idx, c_text in enumerate(_split_granular(text)):
         meta = {
-            "chunk_index": i,
-            "source_type": "pdf",
+            "chunk_index": chunk_idx,
+            "source_type": source_type,
             "content_type": "text",
-            "parent_id": parent_id
         }
-        chunks.append(Chunk(embed_text=t, payload_text=t, metadata=meta))
-        
+        chunks.append(Chunk(embed_text=c_text, payload_text=c_text, metadata=meta))
     return chunks

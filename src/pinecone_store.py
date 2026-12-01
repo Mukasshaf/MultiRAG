@@ -70,7 +70,6 @@ def upsert_chunks(
         chunk_index = meta.get("chunk_index", 0)
         source_type = meta.get("source_type")
         content_type = meta.get("content_type")
-        parent_id = meta.get("parent_id")
         
         if not source_type or not content_type:
             logger.warning(f"[PINECONE] Skipping chunk {doc_id}:{chunk_index} - missing source_type or content_type")
@@ -88,9 +87,6 @@ def upsert_chunks(
             "payload_text": chunk.payload_text[:2000],
             "language": meta.get("language", "unknown")
         }
-        
-        if parent_id:
-            pinecone_meta["parent_id"] = parent_id
 
         vec: Dict[str, Any] = {
             "id": vec_id,
@@ -170,7 +166,6 @@ def query_index(
             "page": meta.get("page", 0),
             "chunk_index": meta.get("chunk_index", 0),
             "payload_text": meta.get("payload_text", meta.get("text", "")),
-            "parent_id": meta.get("parent_id")
         })
 
     return results
@@ -179,7 +174,7 @@ def delete_by_source(source_file: str, index=None) -> None:
     if index is None:
         index = get_index()
 
-    index.delete(filter={"source_file": {"": source_file}})
+    index.delete(filter={"source_file": source_file})
     logger.info(f"[PINECONE] Deleted all vectors for source_file='{source_file}'")
 
 def get_index_stats(index=None) -> Dict[str, Any]:

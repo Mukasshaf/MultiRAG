@@ -22,10 +22,15 @@ def _load_txt(path: Path) -> str:
     return docs[0].page_content if docs else ""
 
 def _load_docx(path: Path) -> str:
-    from langchain_community.document_loaders import Docx2txtLoader
-    loader = Docx2txtLoader(str(path))
-    docs = loader.load()
-    return docs[0].page_content if docs else ""
+    try:
+        from langchain_community.document_loaders import Docx2txtLoader
+        loader = Docx2txtLoader(str(path))
+        docs = loader.load()
+        return docs[0].page_content if docs else ""
+    except Exception:
+        import docx
+        doc = docx.Document(str(path))
+        return "\n\n".join(p.text for p in doc.paragraphs if p.text.strip())
 
 def _load_md(path: Path) -> str:
     from langchain_community.document_loaders import TextLoader

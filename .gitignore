@@ -18,13 +18,8 @@ data/*
 !data/README.md
 
 
-.vscode/
-.idea/
-*.swp
-.DS_Store
-Thumbs.db
 
 .ipynb_checkpoints/
 *.ipynb
 
-MultiRAG_Architecture.drawio
+assets/*.drawio

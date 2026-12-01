@@ -20,7 +20,7 @@ def rerank(
     query: str,
     candidates: List[Dict[str, Any]],
     model_name: str,
-    top_n: int = 5,
+    top_n: int | None = 5,
 ) -> List[Dict[str, Any]]:
     if not candidates:
         return candidates
@@ -33,9 +33,10 @@ def rerank(
         c["rerank_score"] = float(s)
 
     ranked = sorted(candidates, key=lambda c: c["rerank_score"], reverse=True)
+    limit = top_n if top_n is not None else len(ranked)
     logger.info(
-        f"[RERANKER] Reranked {len(candidates)} candidates -> top {top_n}. "
+        f"[RERANKER] Reranked {len(candidates)} candidates -> top {limit}. "
         f"Top score: {ranked[0]['rerank_score']:.4f}"
     )
-    return ranked[:top_n]
+    return ranked[:limit]
 

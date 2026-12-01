@@ -75,7 +75,7 @@ def ingest_directory(data_dir: Optional[str] = None, force: bool = False) -> Lis
         for file_path in sorted(dir_path.rglob(f"*{ext}")):
             if (
                 file_path.name.startswith(".")
-                or file_path.name == "bm25_model.json"
+                or file_path.name in ("bm25_model.json", "parent_store.json", "parent_child_manifest.json")
                 or "eval" in file_path.parts
             ):
                 continue
@@ -146,7 +146,7 @@ def _reindex_sparse(index, dir_path: Path, results: List[dict]) -> None:
         for file_path in sorted(dir_path.rglob(f"*{ext}")):
             if (
                 file_path.name.startswith(".")
-                or file_path.name == "bm25_model.json"
+                or file_path.name in ("bm25_model.json", "parent_store.json", "parent_child_manifest.json")
                 or "eval" in file_path.parts
             ):
                 continue
